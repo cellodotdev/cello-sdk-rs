@@ -4,6 +4,12 @@ All notable changes to this workspace are recorded here, following [Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+### Added
+
+- Published to crates.io with trusted publishing: `cello-sdk`, `cello-sdk-otel` and `cello-sdk-prometheus` (`cargo add cello-sdk`). The git tag dependency keeps working.
+
 ## [0.2.0] - 2026-12-14
 
 ### Changed
@@ -37,5 +43,6 @@ All notable changes to this workspace are recorded here, following [Keep a Chang
 - Release tooling: `.github/workflows/release.yml` runs the CI jobs on a `v*` tag, checks that the workspace version equals the tag and that this changelog has an entry for it, attaches the rustdoc as `cello-sdk-rs-<version>-api-docs.tar.gz` and creates the GitHub Release with generated notes (`--prerelease` for suffixed tags). `scripts/consumer-test.sh <tag>` builds the code of `examples/hello` against a tag as a git dependency.
 - Runnable examples in the rustdoc of the `worker`, `client`, `pipeline` and `testkit` modules.
 
-[Unreleased]: https://github.com/cellodotdev/cello-sdk-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/cellodotdev/cello-sdk-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/cellodotdev/cello-sdk-rs/releases/tag/v0.2.1
 [0.2.0]: https://github.com/cellodotdev/cello-sdk-rs/releases/tag/v0.2.0

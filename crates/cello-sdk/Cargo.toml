@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [features]
 # Pipelines declared in Rust and rendered as manifests.
@@ -37,6 +39,10 @@ serde_yaml_ng = "0.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

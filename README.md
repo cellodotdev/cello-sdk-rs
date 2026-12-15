@@ -10,7 +10,7 @@ Tested against cello 0.3.0 (`cello.version`): CI runs cello's protocol conforman
 
 | SDK version | Worker protocol | Tested against cello | Pipeline CRD |
 | --- | --- | --- | --- |
-| `v0.2.0` | 1.0, 1.1 | `0.3.0` | `cello.dev/v1alpha1` |
+| `v0.2.1` | 1.0, 1.1 | `0.3.0` | `cello.dev/v1alpha1` |
 
 "Tested against" is the cello release in `cello.version`, which `make conformance` and `make e2e` run the SDK against. Every tag of the workspace shares one version; its notes are in [CHANGELOG.md](CHANGELOG.md). Pushing a tag `vX.Y.Z` runs the CI jobs and creates the GitHub Release (`.github/workflows/release.yml`); `scripts/consumer-test.sh vX.Y.Z` checks that the tag builds as a git dependency from a clean directory.
 
@@ -22,7 +22,13 @@ Tested against cello 0.3.0 (`cello.version`): CI runs cello's protocol conforman
 
 ## Installing
 
-The crates are not published to crates.io; depend on a git tag:
+The crates are published to [crates.io](https://crates.io): `cello-sdk`, `cello-sdk-otel` and `cello-sdk-prometheus`.
+
+```sh
+cargo add cello-sdk
+```
+
+To track unreleased work, depend on a git tag or branch instead:
 
 ```toml
 [dependencies]

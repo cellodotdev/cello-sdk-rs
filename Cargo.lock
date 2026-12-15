@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "cello-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "cello-sdk-otel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "cello-sdk",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "cello-sdk-prometheus"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "prometheus-client",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "cello-sdk-rs-conformance-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "cello-sdk",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "crd-fixtures"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "example-pipelines",
@@ -227,7 +227,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "e2e-check"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "tokio",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "example-hello"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "tokio",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "example-pipeline-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "serde",
@@ -270,14 +270,14 @@ dependencies = [
 
 [[package]]
 name = "example-pipelines"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
 ]
 
 [[package]]
 name = "example-single-task"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "serde",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "example-trigger"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cello-sdk",
  "serde_json",

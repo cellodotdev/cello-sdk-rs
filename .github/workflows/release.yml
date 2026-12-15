@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: ""
+      - run: rustup show
+      - name: The workspace version is the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          found="$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].version] | unique | join(" ")')"
+          if [ "$found" != "$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the workspace version: $found" >&2
+            exit 1
+          fi
+      - name: CHANGELOG.md has an entry for this version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          version="${version%%-*}"
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "CHANGELOG.md has no '## [$version]' heading" >&2
+            exit 1
+          fi
+      - name: Build the API docs
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+          tar -czf "cello-sdk-rs-${GITHUB_REF_NAME#v}-api-docs.tar.gz" -C target doc
+      - name: Create the GitHub Release
+        run: |
+          flags=(--verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" "cello-sdk-rs-${GITHUB_REF_NAME#v}-api-docs.tar.gz"

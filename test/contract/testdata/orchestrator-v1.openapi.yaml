@@ -1,0 +1,1005 @@
+openapi: 3.1.0
+info:
+  title: Cello Orchestrator API
+  version: 0.0.0-dev # set to the release version by scripts/protocol-dist.sh
+  description: >-
+    Pipelines and runs: list pipelines, start a run of a pipeline with input, read runs; plus the
+    development-only bare tasks (`POST /v1/tasks`, `GET /v1/tasks/{taskId}`). The worker protocol is
+    specified separately in worker-v1.openapi.yaml. Every operation needs a Kubernetes ServiceAccount bearer token
+    (ADR-0014). Rationale for triggered runs: ADR-0004.
+servers:
+  - url: http://orchestrator.cello.svc:8080
+security:
+  - serviceAccountToken: []
+paths:
+  /v1/pipelines:
+    get:
+      operationId: listPipelines
+      summary: List pipelines
+      description: >-
+        All pipelines recorded from Pipeline resources, ordered by namespace and name, that the caller may see: a
+        ServiceAccount sees the pipelines of its own namespace, one listed in `AUTH_CLUSTER_PRINCIPALS` sees every
+        namespace. `namespace` only narrows: outside the caller's grant the answer is an empty list, not 403.
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only pipelines in this namespace
+      responses:
+        "200":
+          description: The pipelines
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PipelineList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/pipelines/{namespace}/{name}:
+    get:
+      operationId: getPipeline
+      summary: Read a pipeline
+      description: >-
+        The pipeline as the orchestrator recorded it: its stages, schedule and next scheduled run, whether it is
+        suspended, the `Accepted` condition of the last reconcile and the 10 newest runs, newest first. A caller
+        that may not act in the namespace gets 403.
+        `accepted.status` is `Unknown` with reason `NotReconciled` for a pipeline that was recorded before the
+        orchestrator started reporting it; every pipeline is reconciled again when the orchestrator starts.
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string }
+          description: Namespace of the Pipeline resource
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: Name of the Pipeline resource
+      responses:
+        "200":
+          description: The pipeline
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PipelineDetail" }
+              example:
+                namespace: cello-dev
+                name: product-discovery
+                generation: 2
+                stageCount: 2
+                observedAt: "2026-12-05T11:00:00Z"
+                schedule: "*/3 * * * *"
+                nextRunAt: "2026-12-05T12:03:00Z"
+                suspended: false
+                accepted: { status: "True", reason: Recorded, message: pipeline recorded by the orchestrator }
+                stages:
+                  - { name: fetch-products, image: "example/product-discovery:1", command: [fetch-products] }
+                  - { name: extract-prices, image: "example/product-discovery:1", command: [extract-prices], fanOut: PerItem }
+                recentRuns:
+                  - id: 01990000-0000-7000-8000-000000000000
+                    namespace: cello-dev
+                    pipeline: product-discovery
+                    state: succeeded
+                    stage: extract-prices
+                    stageIndex: 1
+                    stageCount: 2
+                    failedTasks: 0
+                    priority: 0
+                    scheduledAt: "2026-12-05T12:00:00Z"
+                    startedAt: "2026-12-05T12:00:01Z"
+                    finishedAt: "2026-12-05T12:00:11Z"
+        "404":
+          description: Unknown pipeline
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: pipeline_not_found, error: pipeline not found }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/pipelines/{namespace}/{name}/runs:
+    post:
+      operationId: triggerRun
+      summary: Start a run
+      description: >-
+        Starts a run of the pipeline whose first stage receives `input`. It always starts, whatever the
+        pipeline's concurrencyPolicy (that governs schedule ticks only). The call is asynchronous: it
+        returns the run in state `running` and the caller polls `GET /v1/runs/{runId}`. A stage that
+        ends `failed` (after the stage's retries, unless its failurePolicy tolerates the failure) fails the run, and later stages are never queued.
+        A ServiceAccount may start runs in its own namespace only; a cluster-wide caller (`AUTH_CLUSTER_PRINCIPALS`) in any (403 otherwise).
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string }
+          description: Namespace of the Pipeline resource
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: Name of the Pipeline resource
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 255 }
+          description: >-
+            Scoped to the pipeline and kept as long as the run exists. A repeat with the same key returns
+            the existing run with 200, whatever the body and the run's state.
+        - name: Concurrency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 255 }
+          description: >-
+            Scoped to the pipeline. While a run started with the same key is `running`, a trigger returns that
+            run with 200 instead of starting another; once the run finishes the key is free again. Runs without
+            a key never conflict. An Idempotency-Key match is checked first.
+        - name: traceparent
+          in: header
+          required: false
+          schema: { type: string, example: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }
+          description: >-
+            W3C trace context of the caller. When valid, the run's span is a child of the caller's span and
+            joins its trace; otherwise (absent or malformed) the run starts a new trace.
+        - name: tracestate
+          in: header
+          required: false
+          schema: { type: string }
+          description: W3C tracestate, kept with the run when traceparent is valid.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TriggerRequest" }
+            example: { input: { template: welcome, email: ada@example.com } }
+      responses:
+        "200":
+          description: A run already exists for this Idempotency-Key, or a run with this Concurrency-Key is running
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "201":
+          description: Run started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+              example:
+                id: 01990000-0000-7000-8000-000000000000
+                namespace: cello-dev
+                pipeline: customer-email
+                state: running
+                stage: fetch-template
+                stageIndex: 0
+                stageCount: 2
+                failedTasks: 0
+                priority: 0
+                startedAt: "2026-12-05T12:00:00Z"
+        "400":
+          description: Malformed body, `priority` out of range, or Idempotency-Key or Concurrency-Key longer than 255 characters
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: invalid_request, error: request body is not valid JSON for this endpoint }
+        "409":
+          description: The pipeline is suspended (`spec.suspend`). A repeat of an `Idempotency-Key` that already started a run still returns that run.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: pipeline_suspended, error: pipeline is suspended }
+        "404":
+          description: Unknown pipeline
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: pipeline_not_found, error: pipeline not found }
+        "413":
+          description: >-
+            Body larger than the orchestrator's body limit (`MAX_BODY_BYTES`, default 1 MiB). When object storage is
+            configured the limit is `MAX_PAYLOAD_BYTES` (default 16 MiB) instead: an `input` larger than
+            `MAX_BODY_BYTES` is then stored by the orchestrator and handed to the first stage by reference.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: payload_too_large, error: request body too large }
+        "429":
+          description: >-
+            The caller started runs faster than the orchestrator allows: `TRIGGER_RATE_LIMIT` runs per second per
+            ServiceAccount (default 10) with a burst of `TRIGGER_RATE_BURST` (default 50), counted per orchestrator replica.
+            Nothing was started; retry after the delay in `Retry-After`.
+          headers:
+            Retry-After:
+              description: Seconds until the caller may start another run
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: rate_limited, error: too many runs triggered; retry later }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/queues:
+    get:
+      operationId: listQueues
+      summary: Read the queues
+      description: >-
+        One entry per task name that has queued or assigned tasks or a registered worker, ordered by name: the
+        open work and the workers that serve it. Finished tasks are not counted. Empty when there are none.
+        The counts cover the caller's namespace: its tasks and the workers scoped to it. A cluster-wide caller
+        (`AUTH_CLUSTER_PRINCIPALS`) counts everything, bare tasks and unscoped workers included, and `namespace`
+        only narrows; outside the caller's grant the answer is an empty list, not 403.
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only the tasks of this namespace and the workers scoped to it
+      responses:
+        "200":
+          description: The queues
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueueList" }
+              example:
+                queues:
+                  - { taskName: enrich, queued: 3, assigned: 1, oldestQueuedAgeSeconds: 12.5, workers: 2, capacity: 4 }
+                  - { taskName: send-email, queued: 0, assigned: 0, oldestQueuedAgeSeconds: 0, workers: 1, capacity: 1 }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs:
+    get:
+      operationId: listRuns
+      summary: List runs
+      description: >-
+        Runs of the pipelines the caller may see (its own namespace; every namespace for a cluster-wide caller,
+        `AUTH_CLUSTER_PRINCIPALS`), newest first (`startedAt`, then `id`, both descending). Without parameters the 50
+        newest. Filters combine with AND. A page holds at most `limit` runs; when older matching runs exist the
+        response carries `nextCursor`, and following it until it is absent returns every matching run exactly once.
+        Runs that start while paging are not part of an ongoing walk, because the cursor points at an older
+        position.
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only runs of pipelines in this namespace; outside the caller's grant the answer is an empty list, not 403
+        - name: pipeline
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only runs of pipelines with this name
+        - name: state
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/RunState" }
+        - name: startedAfter
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          description: Only runs that started at or after this RFC 3339 time
+        - name: startedBefore
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          description: Only runs that started before this RFC 3339 time
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          description: Opaque; the `nextCursor` of the previous page. Pass the same filters with it.
+      responses:
+        "200":
+          description: The runs; `nextCursor` is present only when older matching runs exist
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunList" }
+              example:
+                runs:
+                  - id: 01990000-0000-7000-8000-000000000000
+                    namespace: cello-dev
+                    pipeline: customer-email
+                    state: failed
+                    stage: fetch-template
+                    stageIndex: 0
+                    stageCount: 2
+                    failedTasks: 0
+                    priority: 0
+                    error: "stage fetch-template: template \"nope\" not found"
+                    startedAt: "2026-12-05T12:00:00Z"
+                    finishedAt: "2026-12-05T12:00:01Z"
+                nextCursor: eyJzIjoiMjAyNi0xMi0wNVQxMjowMDowMFoiLCJpIjoiMDE5OTAwMDAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDAwIn0
+        "400":
+          description: An unknown `state`, a `limit` outside 1 to 200, a timestamp that is not RFC 3339, or a `cursor` that was not issued by this API
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: invalid_request, error: "state must be running, succeeded, failed or cancelled" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs/{runId}:
+    get:
+      operationId: getRun
+      summary: Read a run
+      description: >-
+        The run with `stages`: one entry per stage of the run, in order, with the number of its tasks per state.
+        Stages the run has not reached have zero tasks. Trigger, cancel, retry and the list return the run
+        without `stages`.
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunDetail" }
+              example:
+                id: 01990000-0000-7000-8000-000000000000
+                namespace: cello-dev
+                pipeline: customer-email
+                state: failed
+                stage: fetch-template
+                stageIndex: 0
+                stageCount: 2
+                failedTasks: 1
+                priority: 0
+                error: "stage fetch-template: template \"nope\" not found"
+                startedAt: "2026-12-05T12:00:00Z"
+                finishedAt: "2026-12-05T12:00:01Z"
+                stages:
+                  - { index: 0, name: fetch-template, total: 1, tasks: { queued: 0, assigned: 0, succeeded: 0, failed: 1, cancelled: 0 } }
+                  - { index: 1, name: send-email, total: 0, tasks: { queued: 0, assigned: 0, succeeded: 0, failed: 0, cancelled: 0 } }
+        "404":
+          description: Unknown run, an id that is not a lowercase UUID, or a run outside the caller's namespaces
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: run_not_found, error: run not found }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs/{runId}/events:
+    get:
+      operationId: listRunEvents
+      summary: Read the history of a run
+      description: >-
+        The events of the run in `seq` order. Page with `after`: pass the `nextAfter` of the previous page.
+        A later call with the `seq` of the last event seen returns exactly the events that came after it; none
+        is skipped, also while tasks of the run are being claimed and finished. Details never contain task
+        inputs, outputs or object keys. The events are deleted with the run.
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+        - name: after
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: Return only events with a greater `seq`
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: The events; `nextAfter` is present only when more events exist
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunEvents" }
+              example:
+                events:
+                  - seq: 12
+                    type: run_started
+                    at: "2026-12-05T12:00:00Z"
+                    detail: { trigger: api }
+        "400":
+          description: "`after` is not a non-negative integer or `limit` is not between 1 and 500"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: invalid_request, error: after must be a non-negative integer }
+        "404":
+          description: Unknown run, an id that is not a lowercase UUID, or a run outside the caller's namespaces
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: run_not_found, error: run not found }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs/{runId}/tasks:
+    get:
+      operationId: listRunTasks
+      summary: List the tasks of a run
+      description: >-
+        The tasks of the run in `stageIndex`, `batchIndex` order, without their inputs and outputs. Page with
+        `cursor`: pass the `nextCursor` of the previous page, which is present only when later tasks match.
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+        - name: stageIndex
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 2147483647 }
+          description: Only tasks of this stage
+        - name: state
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/TaskState" }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          description: Opaque; the `nextCursor` of the previous page. Pass the same filters with it.
+      responses:
+        "200":
+          description: The tasks
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunTaskList" }
+              example:
+                tasks:
+                  - id: 01990000-0000-7000-8000-000000000001
+                    name: fetch-template
+                    stageIndex: 0
+                    batchIndex: 0
+                    state: failed
+                    attempt: 1
+                    workerId: 01990000-0000-7000-8000-000000000002
+                    assignedAt: "2026-12-05T12:00:00Z"
+                    finishedAt: "2026-12-05T12:00:01Z"
+                    error: { message: "template \"nope\" not found" }
+        "400":
+          description: "`stageIndex` is not a non-negative integer, `state` is unknown, `limit` is not between 1 and 500, or `cursor` was not issued by this API"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: invalid_request, error: "limit must be an integer between 1 and 500" }
+        "404":
+          description: Unknown run, an id that is not a lowercase UUID, or a run outside the caller's namespaces
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: run_not_found, error: run not found }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs/{runId}/cancel:
+    post:
+      operationId: cancelRun
+      summary: Cancel a run
+      description: >-
+        Ends a running run as `cancelled` and cancels its queued and assigned tasks; workers learn about
+        their assigned tasks from the heartbeat response. A run that already finished is returned
+        unchanged, so cancelling twice is safe.
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+      responses:
+        "200":
+          description: The run, `cancelled` unless it had already finished
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "404":
+          description: Unknown run, an id that is not a lowercase UUID, or a run outside the caller's namespaces
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: run_not_found, error: run not found }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/runs/{runId}/retry:
+    post:
+      operationId: retryRun
+      summary: Retry a failed run from the stage that failed
+      description: >-
+        Turns a `failed` run back into `running`: the failed and cancelled tasks of the stage the run failed in
+        are queued again with a fresh attempt count, their failures leave `failedTasks`, the run's error and
+        finish time are cleared and a `runTimeout` starts over. Earlier stages and succeeded tasks are not
+        touched. If the run is not retried because its concurrency key is running elsewhere, its tasks are not
+        left queued.
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+      responses:
+        "200":
+          description: The run, now `running`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "404":
+          description: Unknown run, an id that is not a lowercase UUID, or a run outside the caller's namespaces
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: run_not_found, error: run not found }
+        "409":
+          description: >-
+            The run is not `failed` (`run_not_failed`), or another run of the pipeline with the same
+            Concurrency-Key is running (`concurrency_key_active`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                notFailed:
+                  value: { code: run_not_failed, error: only failed runs can be retried }
+                keyActive:
+                  value: { code: concurrency_key_active, error: another run with the same concurrency key is running }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/audit:
+    get:
+      operationId: listAuditRecords
+      summary: List audit records
+      description: >-
+        The audit records of mutating API calls, newest first: starting runs, cancelling and retrying them, queuing
+        bare tasks and registering, draining and deregistering workers (ADR-0017). One record per call by an
+        authenticated caller, rejected calls (403, 404, 429) included; calls without a valid token are not recorded.
+        A ServiceAccount sees the records of its own namespace; a record names the namespace of the pipeline or run the
+        call addressed. A cluster-wide caller (`AUTH_CLUSTER_PRINCIPALS`) sees every record, including those without a
+        namespace, and `namespace` narrows to one. A `namespace` outside the caller's grant gives an empty list, not 403.
+        Records are kept for `RUN_RETENTION`.
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only records of this namespace
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          description: Opaque; the `nextCursor` of the previous page. Pass the same filters with it.
+      responses:
+        "200":
+          description: The records
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditRecordList" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/tasks:
+    post:
+      operationId: enqueueTask
+      summary: Queue a task
+      description: >-
+        Development only. Queues a task that belongs to no run; the route answers 404 `not_found` unless the
+        orchestrator runs with `DEV_BARE_TASKS=true`. A bare task belongs to no namespace, so only a cluster-wide
+        caller (`AUTH_CLUSTER_PRINCIPALS`) may queue one (403 otherwise). Pipeline runs (`POST /v1/pipelines/{namespace}/{name}/runs`)
+        are the supported way to queue work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EnqueueRequest" }
+      responses:
+        "201":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "404":
+          description: Bare tasks are disabled (`DEV_BARE_TASKS` is not set)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: not_found, error: not found }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/tasks/{taskId}:
+    get:
+      operationId: getTask
+      summary: Read a task
+      description: The task with its input and, once it ended, its output or error.
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Uuid" }
+      responses:
+        "200":
+          description: The task
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+        "404":
+          description: Unknown task, an id that is not a lowercase UUID, or a task outside the caller's namespaces (bare tasks included, unless the caller is cluster-wide)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: task_not_found, error: "task not found" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+components:
+  securitySchemes:
+    serviceAccountToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        A Kubernetes ServiceAccount token whose audience includes the orchestrator's AUTH_AUDIENCE (default
+        cello), e.g. from kubectl create token <sa> --audience cello. ADR-0014.
+  responses:
+    Unauthenticated:
+      description: Missing, malformed, invalid or expired bearer token, or one without the orchestrator's audience
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: unauthenticated, error: "a bearer token is required" }
+    Forbidden:
+      description: "The credential is valid but not permitted: only ServiceAccount tokens are accepted"
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: forbidden, error: "only Kubernetes ServiceAccount tokens are accepted" }
+    InvalidRequest:
+      description: Malformed body or a field rule violated
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: invalid_request, error: "name is required" }
+    PayloadTooLarge:
+      description: Body larger than the orchestrator's body limit (`MAX_BODY_BYTES`, default 1 MiB)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: payload_too_large, error: "request body too large" }
+    Unavailable:
+      description: The orchestrator cannot reach its database; retry after `Retry-After` seconds
+      headers:
+        Retry-After:
+          description: Seconds to wait before the next call
+          schema: { type: integer, minimum: 0 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: unavailable, error: "database unavailable; retry later" }
+    Internal:
+      description: Unexpected failure
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: internal, error: internal error }
+  schemas:
+    Uuid:
+      type: string
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      description: Lowercase UUID
+    Error:
+      type: object
+      required: [code, error]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, not_found, pipeline_not_found, pipeline_suspended, run_not_found, run_not_failed, concurrency_key_active, task_not_found, payload_too_large, rate_limited, unauthenticated, forbidden, internal, unavailable]
+        error:
+          type: string
+    PipelineList:
+      type: object
+      required: [pipelines]
+      properties:
+        pipelines:
+          type: array
+          items: { $ref: "#/components/schemas/Pipeline" }
+    Pipeline:
+      type: object
+      required: [namespace, name, generation, stageCount, observedAt]
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+        generation: { type: integer }
+        stageCount: { type: integer, minimum: 0 }
+        observedAt: { type: string, format: date-time }
+    QueueList:
+      type: object
+      required: [queues]
+      properties:
+        queues:
+          type: array
+          items: { $ref: "#/components/schemas/Queue" }
+    Queue:
+      type: object
+      required: [taskName, queued, assigned, oldestQueuedAgeSeconds, workers, capacity]
+      properties:
+        taskName: { type: string }
+        queued: { type: integer, minimum: 0 }
+        assigned: { type: integer, minimum: 0 }
+        oldestQueuedAgeSeconds:
+          type: number
+          minimum: 0
+          description: Age of the oldest queued task that is claimable now; 0 when none is (no queued task, or all wait for a retry delay)
+        workers: { type: integer, minimum: 0, description: Registered workers that serve the task name }
+        capacity: { type: integer, minimum: 0, description: Sum of the capacity of those workers }
+    PipelineDetail:
+      allOf:
+        - $ref: "#/components/schemas/Pipeline"
+      type: object
+      required: [suspended, accepted, stages, recentRuns]
+      properties:
+        schedule: { type: string, description: Cron expression in UTC; absent for a pipeline that only runs on request }
+        nextRunAt:
+          type: string
+          format: date-time
+          description: When the schedule starts the next run; absent without a valid schedule and while suspended
+        suspended: { type: boolean, description: "`spec.suspend`: no run starts, not even on request" }
+        accepted: { $ref: "#/components/schemas/Acceptance" }
+        stages:
+          type: array
+          items: { $ref: "#/components/schemas/PipelineStage" }
+        recentRuns:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/Run" }
+          description: The newest runs, newest first
+    PipelineStage:
+      type: object
+      required: [name, image]
+      properties:
+        name: { type: string }
+        image: { type: string }
+        command: { type: array, items: { type: string }, description: Overrides the image entrypoint; absent when not set }
+        fanOut: { type: string, description: "`PerItem` or `PerAvailableWorker`; absent when the stage does not fan out" }
+    Acceptance:
+      type: object
+      description: The `Accepted` condition of the Pipeline resource as the orchestrator last reported it
+      required: [status, reason, message]
+      properties:
+        status: { type: string, enum: ["True", "False", Unknown] }
+        reason: { type: string, description: "`Recorded`, `InvalidSchedule` or `NotReconciled`" }
+        message: { type: string }
+    TriggerRequest:
+      type: object
+      properties:
+        input:
+          description: Any JSON, delivered as the input of the first stage's task; absent is null
+        priority:
+          type: integer
+          minimum: -100
+          maximum: 100
+          default: 0
+          description: >-
+            Higher is claimed first, among tasks of the same task name; the run's tasks inherit it. Scheduled
+            runs have priority 0. A value that is not an integer between -100 and 100 is 400 `invalid_request`.
+    RunEvents:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/RunEvent" }
+        nextAfter:
+          type: integer
+          description: The `seq` of the last returned event; present only when more events exist
+    RunEvent:
+      type: object
+      required: [seq, type, at, detail]
+      properties:
+        seq: { type: integer, description: Orders the events of a run; ids of different runs interleave }
+        type:
+          type: string
+          enum: [run_started, stage_queued, task_assigned, task_released, task_retried, task_failed, run_finished, run_retried]
+        at: { type: string, format: date-time }
+        detail:
+          type: object
+          description: >-
+            By type. `run_started`: `trigger` (schedule, api), `scheduled_at` (schedule only).
+            `stage_queued`: `stage`, `stage_index`, `tasks`. `task_assigned`: the task keys and `worker_id`.
+            `task_released`: the task keys, `worker_id`, `reason` (session_lost, deregistered, expired) and `state`
+            (queued, failed). `task_retried`: the task keys, `error` and `not_before` when the retry is delayed.
+            `task_failed`: the task keys and `error`. `run_finished`: `state`, `failed_tasks` and `error` for a
+            failed run. `run_retried`: `stage_index`. The task keys are `task_id`, `stage`, `stage_index`,
+            `batch_index` and `attempt`.
+    RunList:
+      type: object
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          items: { $ref: "#/components/schemas/Run" }
+        nextCursor:
+          type: string
+          description: Pass as `cursor` to get the next page; present only when older matching runs exist
+    AuditRecordList:
+      type: object
+      required: [records]
+      properties:
+        records:
+          type: array
+          items: { $ref: "#/components/schemas/AuditRecord" }
+        nextCursor:
+          type: string
+          description: Pass as `cursor` to get the next page; present only when older matching records exist
+    AuditRecord:
+      type: object
+      required: [id, at, principal, method, route, status, sourceAddress]
+      properties:
+        id: { type: integer, minimum: 1, description: Increases with every record }
+        at: { type: string, format: date-time, description: When the call was made }
+        principal: { type: string, description: "The caller's Kubernetes username, e.g. system:serviceaccount:shop:api" }
+        method: { type: string }
+        route: { type: string, description: "The route's path pattern, e.g. /v1/pipelines/{namespace}/{name}/runs" }
+        status: { type: integer, description: The HTTP status the call was answered with }
+        namespace: { type: string, description: Namespace of the pipeline or run the call addressed }
+        pipeline: { type: string }
+        runId: { $ref: "#/components/schemas/Uuid" }
+        workerId: { $ref: "#/components/schemas/Uuid" }
+        sourceAddress: { type: string, description: "Host of the connection's remote address; behind a proxy, the proxy" }
+    RunState:
+      type: string
+      enum: [running, succeeded, failed, cancelled]
+    TaskState:
+      type: string
+      enum: [queued, assigned, succeeded, failed, cancelled]
+    RunDetail:
+      allOf:
+        - $ref: "#/components/schemas/Run"
+      type: object
+      required: [stages]
+      properties:
+        stages:
+          type: array
+          items: { $ref: "#/components/schemas/RunStage" }
+    RunStage:
+      type: object
+      required: [index, name, total, tasks]
+      properties:
+        index: { type: integer, minimum: 0 }
+        name: { type: string }
+        total: { type: integer, minimum: 0, description: Number of tasks of the stage; the sum of `tasks` }
+        tasks:
+          type: object
+          required: [queued, assigned, succeeded, failed, cancelled]
+          properties:
+            queued: { type: integer, minimum: 0 }
+            assigned: { type: integer, minimum: 0 }
+            succeeded: { type: integer, minimum: 0 }
+            failed: { type: integer, minimum: 0 }
+            cancelled: { type: integer, minimum: 0 }
+    RunTaskList:
+      type: object
+      required: [tasks]
+      properties:
+        tasks:
+          type: array
+          items: { $ref: "#/components/schemas/RunTask" }
+        nextCursor:
+          type: string
+          description: Pass as `cursor` to get the next page; present only when later matching tasks exist
+    RunTask:
+      type: object
+      required: [id, name, stageIndex, batchIndex, state, attempt]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string, description: Task name; equals the stage name }
+        stageIndex: { type: integer, minimum: 0 }
+        batchIndex: { type: integer, minimum: 0, description: Position of the task among the tasks of the stage }
+        state: { $ref: "#/components/schemas/TaskState" }
+        attempt: { type: integer, minimum: 0, description: Counted deliveries so far }
+        workerId: { $ref: "#/components/schemas/Uuid" }
+        assignedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+        error:
+          type: object
+          required: [message]
+          properties:
+            message: { type: string }
+    Run:
+      type: object
+      required: [id, namespace, pipeline, state, stage, stageIndex, stageCount, failedTasks, priority, startedAt]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        namespace: { type: string, description: Namespace of the pipeline }
+        pipeline: { type: string, description: Name of the pipeline }
+        state: { $ref: "#/components/schemas/RunState" }
+        stage: { type: string, description: Name of the stage the run is at }
+        stageIndex: { type: integer, minimum: 0 }
+        stageCount: { type: integer, minimum: 0 }
+        error:
+          type: string
+          description: "Present when failed: `stage <name>: <message>`"
+        failedTasks:
+          type: integer
+          minimum: 0
+          description: >-
+            Tasks that ended failed in the stages the run has judged. Non-zero on a succeeded run only when a
+            stage with failurePolicy Continue tolerated failures; failures of a stage that is still running
+            are counted when the stage is judged.
+        priority: { type: integer, minimum: -100, maximum: 100, description: "Priority the run was started with; 0 for scheduled runs" }
+        scheduledAt:
+          type: string
+          format: date-time
+          description: Cron time the run was started for; absent when started through the API
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+    TaskName:
+      type: string
+      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+      minLength: 1
+      maxLength: 63
+    TaskOrigin:
+      type: object
+      description: Where a task came from. Every property is absent for tasks queued through POST /v1/tasks.
+      properties:
+        runId: { $ref: "#/components/schemas/Uuid" }
+        namespace: { type: string, description: Namespace of the run's pipeline }
+        pipeline: { type: string, description: Name of the run's pipeline }
+        stage: { type: string, description: Name of the stage; equals the task name }
+        stageIndex: { type: integer, minimum: 0 }
+        batchIndex: { type: integer, minimum: 0, description: Position of the task among the tasks of the stage }
+        batchCount: { type: integer, minimum: 1, description: Number of tasks of the stage }
+    EnqueueRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: "#/components/schemas/TaskName" }
+        input:
+          description: Any JSON; absent is stored as null
+    Task:
+      allOf:
+        - $ref: "#/components/schemas/TaskOrigin"
+      type: object
+      required: [id, name, state, attempt, maxAttempts, priority, createdAt]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { $ref: "#/components/schemas/TaskName" }
+        state: { $ref: "#/components/schemas/TaskState" }
+        attempt: { type: integer, minimum: 0 }
+        maxAttempts: { type: integer, minimum: 1 }
+        priority: { type: integer, minimum: -100, maximum: 100 }
+        inputRef: { type: string, description: Present for payload readers when the input was passed by reference; input is then null }
+        outputRef: { type: string, description: Present for payload readers when the output was passed by reference; output is then null }
+        deadline: { type: string, format: date-time, description: Present while assigned when the stage has a timeout }
+        input: { description: "Present only for payload readers (AUTH_PAYLOAD_PRINCIPALS, ADR-0016); other callers get the task without it" }
+        output: { description: "Present only for payload readers, once the task succeeded" }
+        error:
+          type: object
+          required: [message]
+          properties:
+            message: { type: string, description: "The error the worker reported, at most 4096 bytes" }
+        workerId: { $ref: "#/components/schemas/Uuid" }
+        createdAt: { type: string, format: date-time }
+        assignedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }

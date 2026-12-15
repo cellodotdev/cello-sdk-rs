@@ -1,0 +1,17 @@
+[package]
+name = "example-single-task"
+description = "A single-task worker for a stage in Job mode: handles one task and exits with the outcome as its status"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../../crates/cello-sdk" }
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

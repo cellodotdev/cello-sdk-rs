@@ -1,0 +1,19 @@
+[package]
+name = "example-pipeline-worker"
+description = "The worker image of the example pipeline: one binary, the stage's command picks the handler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../../crates/cello-sdk" }
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

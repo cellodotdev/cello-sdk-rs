@@ -1,0 +1,42 @@
+[package]
+name = "cello-sdk"
+description = "Rust SDK for cello: worker runtime, pipeline manifests and orchestrator client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Pipelines declared in Rust and rendered as manifests.
+pipeline = ["dep:serde_yaml_ng"]
+# An in-process fake orchestrator and run_task, for testing handlers.
+testkit = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/net"]
+
+[dependencies]
+bytes.workspace = true
+http-body-util = { version = "0.1.5", optional = true }
+hyper = { version = "1.13", optional = true, features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", optional = true, features = ["tokio"] }
+jiff.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = { version = "0.10", optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+serde_yaml_ng = "0.10"
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

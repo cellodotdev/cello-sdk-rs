@@ -1,0 +1,21 @@
+[package]
+name = "cello-sdk-prometheus"
+description = "Prometheus metrics for cello workers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../cello-sdk" }
+prometheus-client = "0.26"
+
+[dev-dependencies]
+cello-sdk = { path = "../cello-sdk", features = ["testkit"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

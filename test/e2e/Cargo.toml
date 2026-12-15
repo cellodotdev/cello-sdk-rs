@@ -1,0 +1,16 @@
+[package]
+name = "e2e-check"
+description = "Checks a finished run of the example pipeline on a cluster: tasks, workers, scope and pods"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../../crates/cello-sdk" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,665 @@
+openapi: 3.1.0
+info:
+  title: Cello Worker Protocol
+  version: 0.0.0-dev # set to the release version by scripts/protocol-dist.sh
+  description: >-
+    Language-neutral protocol between Cello workers and the orchestrator. Normative prose:
+    worker-v1.md. Delivery is at-least-once; handlers must be idempotent.
+    Protocol versions 1.0 and 1.1, negotiated at registration.
+    Every call needs a Kubernetes ServiceAccount bearer token; a session is bound to the credential that registered it
+    (worker-v1.md, Authentication).
+servers:
+  - url: http://orchestrator.cello.svc:8080
+security:
+  - serviceAccountToken: []
+paths:
+  /v1/workers:
+    post:
+      operationId: registerWorker
+      summary: Register a worker and the tasks it handles
+      description: >-
+        A ServiceAccount may register workers scoped to its own namespace. A worker without a `scope`, or scoped to
+        another namespace, needs a cluster-wide grant (`AUTH_CLUSTER_PRINCIPALS`); without it the answer is 403.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RegisterResponse" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    get:
+      operationId: listWorkers
+      summary: List registered workers, oldest registration first
+      description: >-
+        Filters combine with AND. The list holds the workers scoped to the caller's namespace; a cluster-wide caller
+        (`AUTH_CLUSTER_PRINCIPALS`) sees every worker, unscoped ones included. `namespace` only narrows: outside the
+        caller's grant the answer is an empty list, not 403.
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+          description: Only workers scoped to this namespace
+        - name: taskName
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/TaskName" }
+          description: Only workers that serve this task name
+        - name: lifecycle
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/Lifecycle" }
+        - name: available
+          in: query
+          required: false
+          schema: { type: boolean }
+          description: "`true`: only workers that are not draining and have activeTasks below capacity; `false`: only the others"
+      responses:
+        "200":
+          description: Workers
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkerList" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+    delete:
+      operationId: deregisterWorker
+      summary: Remove a worker and release its assigned tasks without counting the deliveries
+      responses:
+        "204":
+          description: Removed, or the worker was unknown
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/drain:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+    post:
+      operationId: drainWorker
+      summary: Tell the worker to finish its tasks and claim no more
+      description: >-
+        The worker keeps its assigned tasks; every later poll answers `{"tasks":[]}` at once and the worker is no
+        longer `available`. Deregistering afterwards releases any unfinished task without counting the delivery.
+      responses:
+        "204":
+          description: Draining
+        "404": { $ref: "#/components/responses/WorkerNotFound" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/heartbeat:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+    post:
+      operationId: heartbeatWorker
+      summary: Keep the worker alive and reconcile its active tasks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HeartbeatRequest" }
+      responses:
+        "200":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HeartbeatResponse" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "404": { $ref: "#/components/responses/WorkerNotFound" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/poll:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+    post:
+      operationId: pollTasks
+      summary: Claim tasks; held up to pollTimeoutSeconds when none are assignable
+      responses:
+        "200":
+          description: Assigned tasks, possibly none
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PollResponse" }
+        "404": { $ref: "#/components/responses/WorkerNotFound" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/tasks/{taskId}/result:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      operationId: reportTaskResult
+      summary: Report the outcome of an assigned task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResultRequest" }
+      responses:
+        "204":
+          description: Accepted
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "409":
+          description: The task is not assigned to this worker; drop the result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: task_not_assigned, error: "task is not assigned to this worker" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/tasks/{taskId}/input:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      operationId: getTaskInput
+      summary: Read the input of an assigned task
+      description: >-
+        The way to read an input that was passed by reference (the poll task has `inputRef` and a null `input`),
+        and also valid for an inline input. The orchestrator streams the object; the worker holds no storage
+        credentials.
+      responses:
+        "200":
+          description: The input, raw JSON
+          content:
+            application/json:
+              schema: {}
+        "404":
+          description: >-
+            `payload_not_found`: the object is gone. The orchestrator has already failed the task without a retry;
+            the worker drops it and reports nothing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: payload_not_found, error: input payload not found }
+        "409":
+          description: The task is not assigned to this worker
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: task_not_assigned, error: task is not assigned to this worker }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/workers/{workerId}/tasks/{taskId}/output:
+    parameters:
+      - $ref: "#/components/parameters/WorkerId"
+      - $ref: "#/components/parameters/TaskId"
+    put:
+      operationId: putTaskOutput
+      summary: Upload the output of an assigned task for reporting by reference
+      description: >-
+        The body is the raw JSON output; `Content-Length` is required. The orchestrator stores it under
+        `tasks/<taskId>/output`. Report it with a `succeeded` result carrying that `outputRef` instead of `output`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {}
+      responses:
+        "201":
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outputRef]
+                properties:
+                  outputRef: { type: string, example: "tasks/01990000-0000-7000-8000-000000000000/output" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "409":
+          description: The task is not assigned to this worker
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: task_not_assigned, error: task is not assigned to this worker }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/tasks:
+    post:
+      operationId: enqueueTask
+      summary: Queue a task
+      description: >-
+        Development only. Queues a task that belongs to no run; the route answers 404 `not_found` unless the
+        orchestrator runs with `DEV_BARE_TASKS=true`. A bare task belongs to no namespace, so only a cluster-wide
+        caller (`AUTH_CLUSTER_PRINCIPALS`) may queue one (403 otherwise). Pipeline runs (`POST /v1/pipelines/{namespace}/{name}/runs`
+        in orchestrator-v1.openapi.yaml) are the supported way to queue work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EnqueueRequest" }
+      responses:
+        "201":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "404":
+          description: Bare tasks are disabled (`DEV_BARE_TASKS` is not set)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: not_found, error: not found }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/tasks/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      operationId: getTask
+      summary: Read a task
+      responses:
+        "200":
+          description: The task
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+        "404":
+          description: Unknown task, or a task outside the caller's namespaces (bare tasks included, unless the caller is cluster-wide)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example: { code: task_not_found, error: "task not found" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+components:
+  securitySchemes:
+    serviceAccountToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        A Kubernetes ServiceAccount token whose audience includes the orchestrator's AUTH_AUDIENCE (default
+        cello), e.g. from kubectl create token <sa> --audience cello. ADR-0014.
+  parameters:
+    WorkerId:
+      name: workerId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Uuid" }
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Uuid" }
+  responses:
+    Unauthenticated:
+      description: Missing, malformed, invalid or expired bearer token, or one without the orchestrator's audience
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: unauthenticated, error: "a bearer token is required" }
+    Forbidden:
+      description: "The credential is valid but not permitted: not a ServiceAccount token, or the worker id belongs to a session registered with another credential"
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: forbidden, error: "the credential is not bound to this worker" }
+    InvalidRequest:
+      description: Malformed body or a field rule violated
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: invalid_request, error: "name is required" }
+    WorkerNotFound:
+      description: Unknown worker (never registered, deregistered or expired); the session is lost
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: worker_not_found, error: "worker not found" }
+    PayloadTooLarge:
+      description: Body larger than the limit (maxInlineBytes; for an output upload maxPayloadBytes, and any upload when maxPayloadBytes is 0)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: payload_too_large, error: "request body too large" }
+    Unavailable:
+      description: |
+        The call could not be served now. `unavailable`: the orchestrator cannot reach its database; any endpoint can
+        answer it while the database is down. `shutting_down` (poll only): this orchestrator replica is shutting down.
+        In both cases the worker keeps its session, waits `Retry-After` seconds and tries again; results follow the
+        result retry policy.
+      headers:
+        Retry-After:
+          description: Seconds to wait before the next call
+          schema: { type: integer, minimum: 0 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: unavailable, error: "database unavailable; retry later" }
+    Internal:
+      description: Unexpected failure
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { code: internal, error: internal error }
+  schemas:
+    Uuid:
+      type: string
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      description: Lowercase UUID
+    TaskName:
+      type: string
+      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+      minLength: 1
+      maxLength: 63
+    Lifecycle:
+      type: string
+      enum: [long-running, single-task]
+    Error:
+      type: object
+      required: [code, error]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, not_found, worker_not_found, task_not_found, task_not_assigned, payload_not_found, payload_too_large, unauthenticated, forbidden, internal, unavailable, shutting_down]
+        error:
+          type: string
+    RegisterRequest:
+      type: object
+      required: [name, tasks]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 253
+          description: Human-readable worker name, e.g. the pod name
+        tasks:
+          type: array
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/TaskName" }
+        capacity:
+          type: integer
+          minimum: 1
+          maximum: 1024
+          default: 1
+          description: Maximum concurrent tasks; must be 1 for single-task
+        lifecycle:
+          allOf:
+            - $ref: "#/components/schemas/Lifecycle"
+          default: long-running
+        scope:
+          allOf:
+            - $ref: "#/components/schemas/Scope"
+          description: >-
+            Restricts the worker to the tasks of one pipeline (feature queue-scope). Absent or null:
+            the worker claims by task name across all scopes, bare tasks included.
+        protocolVersions:
+          type: array
+          minItems: 1
+          items: { type: string }
+          example: ["1.0", "1.1"]
+          description: >-
+            Protocol versions the worker speaks. The orchestrator selects the highest supported
+            version listed and ignores entries it does not know. Absent or null means 1.0.
+            A list with no supported version is rejected with 400.
+    Scope:
+      type: object
+      required: [namespace, pipeline]
+      properties:
+        namespace:
+          type: string
+          description: Kubernetes namespace of the pipeline; a DNS-1123 label
+        pipeline:
+          type: string
+          description: Name of the pipeline; a DNS-1123 subdomain
+    RegisterResponse:
+      type: object
+      required: [workerId, heartbeatIntervalSeconds, workerTimeoutSeconds, pollTimeoutSeconds, maxInlineBytes, maxPayloadBytes, protocolVersion, features]
+      properties:
+        workerId: { $ref: "#/components/schemas/Uuid" }
+        heartbeatIntervalSeconds: { type: integer, minimum: 1 }
+        workerTimeoutSeconds: { type: integer, minimum: 1 }
+        pollTimeoutSeconds: { type: integer, minimum: 1 }
+        maxInlineBytes:
+          type: integer
+          minimum: 1024
+          description: Largest request body the orchestrator accepts (MAX_BODY_BYTES); larger payloads go by reference
+        maxPayloadBytes:
+          type: integer
+          minimum: 0
+          description: Largest payload accepted by reference (MAX_PAYLOAD_BYTES); 0 when the orchestrator has no object storage
+        protocolVersion:
+          type: string
+          example: "1.1"
+          description: The protocol version selected for this session
+        features:
+          type: array
+          items: { type: string }
+          description: Names of what the orchestrator serves at protocolVersion; empty for 1.0. Receivers ignore names they do not know.
+    HeartbeatRequest:
+      type: object
+      required: [activeTaskIds]
+      properties:
+        activeTaskIds:
+          type: array
+          items: { $ref: "#/components/schemas/Uuid" }
+          description: Ids of tasks the worker received and has not yet reported
+    HeartbeatResponse:
+      type: object
+      required: [stopTaskIds]
+      properties:
+        stopTaskIds:
+          type: array
+          items: { $ref: "#/components/schemas/Uuid" }
+          description: >-
+            Ids from activeTaskIds that are no longer assigned to this worker (the run was cancelled or
+            failed, or the delivery timed out). The worker cancels their handlers and drops their results.
+    PollResponse:
+      type: object
+      required: [tasks]
+      properties:
+        tasks:
+          type: array
+          items: { $ref: "#/components/schemas/AssignedTask" }
+    TaskOrigin:
+      type: object
+      description: Where a task came from. Every property is absent for tasks queued through POST /v1/tasks.
+      properties:
+        runId: { $ref: "#/components/schemas/Uuid" }
+        namespace: { type: string, description: Namespace of the run's pipeline }
+        pipeline: { type: string, description: Name of the run's pipeline }
+        stage: { type: string, description: Name of the stage; equals the task name }
+        stageIndex: { type: integer, minimum: 0 }
+        batchIndex: { type: integer, minimum: 0, description: Position of the task among the tasks of the stage }
+        batchCount: { type: integer, minimum: 1, description: Number of tasks of the stage }
+    AssignedTask:
+      allOf:
+        - $ref: "#/components/schemas/TaskOrigin"
+      type: object
+      required: [id, name, input, attempt, maxAttempts, priority]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { $ref: "#/components/schemas/TaskName" }
+        input: {}
+        attempt: { type: integer, minimum: 1 }
+        maxAttempts:
+          type: integer
+          minimum: 1
+          description: Counted deliveries the task may use; 1 without a retry policy
+        priority: { type: integer, minimum: -100, maximum: 100, description: "Priority of the task's run; 0 for tasks queued through POST /v1/tasks" }
+        inputRef:
+          type: string
+          description: Present when the input was passed by reference; input is then null. Fetch it with GET .../input.
+        deadline:
+          type: string
+          format: date-time
+          description: >-
+            Present when the stage has a timeout: when this delivery times out (claim time plus the timeout).
+            The orchestrator enforces it within one sweep interval; the next heartbeat lists the task in
+            stopTaskIds.
+        traceparent:
+          type: string
+          description: >-
+            W3C trace context of this delivery (`00-<trace id>-<span id>-<flags>`), present for tasks of a run
+            that has a trace. A worker that traces continues from it; the span id is new on every delivery.
+        tracestate:
+          type: string
+          description: W3C tracestate of the run, present together with traceparent when the run carries one.
+    ResultRequest:
+      oneOf:
+        - type: object
+          required: [status]
+          properties:
+            status: { const: succeeded }
+            output:
+              description: Any JSON; absent is stored as null
+            outputRef:
+              type: string
+              description: >-
+                Instead of output: the key returned by PUT .../output for this task (`tasks/<taskId>/output`).
+                Any other key is 400 `invalid_request`, as is output together with outputRef.
+          title: Succeeded
+        - type: object
+          required: [status, error]
+          properties:
+            status: { const: failed }
+            error:
+              type: object
+              required: [message]
+              properties:
+                message:
+                  type: string
+                  minLength: 1
+                  description: >-
+                    Error text; the orchestrator keeps at most the first 4096 bytes, cut at a character boundary. It must not
+                    contain task inputs or outputs: every reader of the task's namespace sees it (ADR-0016).
+            retryable:
+              type: boolean
+              default: true
+              description: false ends the task failed whatever the stage's retry policy
+          title: Failed
+        - type: object
+          required: [status]
+          properties:
+            status: { const: retry }
+            error:
+              type: object
+              properties:
+                message:
+                  type: string
+                  description: >-
+                    Default: retry requested. At most 4096 bytes are kept; it must not contain task inputs or outputs (ADR-0016).
+            retryAfterSeconds:
+              type: integer
+              minimum: 0
+              maximum: 86400
+              description: Wait before the next delivery; absent uses the stage's backoff
+            countAttempt:
+              type: boolean
+              default: true
+              description: false gives the attempt back (attempt is decremented when the task is re-queued)
+            pauseStage:
+              type: boolean
+              default: false
+              description: >-
+                The worker was throttled by a provider. When the task's stage declares rateLimit.pause and its
+                queue is not paused, the orchestrator pauses the queue: no task of it is claimed until the pause
+                ends. The delivery is never counted, whatever countAttempt says.
+          title: Retry
+      discriminator:
+        propertyName: status
+    Worker:
+      type: object
+      required: [id, name, tasks, capacity, activeTasks, draining, protocolVersion, available, lifecycle, registeredAt, lastSeenAt]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string }
+        tasks:
+          type: array
+          items: { $ref: "#/components/schemas/TaskName" }
+        capacity: { type: integer, minimum: 1, maximum: 1024 }
+        activeTasks: { type: integer, minimum: 0 }
+        draining: { type: boolean, description: The worker was told to drain }
+        scope:
+          allOf:
+            - $ref: "#/components/schemas/Scope"
+          description: The pipeline the worker was registered for; absent when it is not scoped
+        protocolVersion: { type: string, description: The protocol version negotiated at registration }
+        available:
+          type: boolean
+          description: not draining and activeTasks < capacity
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        registeredAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+    WorkerList:
+      type: object
+      required: [workers]
+      properties:
+        workers:
+          type: array
+          items: { $ref: "#/components/schemas/Worker" }
+    EnqueueRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: "#/components/schemas/TaskName" }
+        input:
+          description: Any JSON; absent is stored as null
+    Task:
+      allOf:
+        - $ref: "#/components/schemas/TaskOrigin"
+      type: object
+      required: [id, name, state, attempt, maxAttempts, priority, createdAt]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { $ref: "#/components/schemas/TaskName" }
+        state:
+          type: string
+          enum: [queued, assigned, succeeded, failed, cancelled]
+        attempt: { type: integer, minimum: 0 }
+        maxAttempts: { type: integer, minimum: 1 }
+        priority: { type: integer, minimum: -100, maximum: 100 }
+        inputRef: { type: string, description: Present for payload readers when the input was passed by reference; input is then null }
+        outputRef: { type: string, description: Present for payload readers when the output was passed by reference; output is then null }
+        deadline: { type: string, format: date-time, description: Present while assigned when the stage has a timeout }
+        input: { description: "Present only for payload readers (AUTH_PAYLOAD_PRINCIPALS, ADR-0016); other callers get the task without it" }
+        output: { description: "Present only for payload readers, once the task succeeded" }
+        error:
+          type: object
+          required: [message]
+          properties:
+            message: { type: string, description: "The error the worker reported, at most 4096 bytes" }
+        workerId: { $ref: "#/components/schemas/Uuid" }
+        createdAt: { type: string, format: date-time }
+        assignedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }

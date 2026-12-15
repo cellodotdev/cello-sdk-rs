@@ -1,0 +1,16 @@
+# Direct normal dependencies of the cello-sdk crate (see docs/adr/0001-core-dependencies.md).
+# One entry per line: `crate`, or `crate:feature` when the crate must be optional and
+# enabled only by that cargo feature. Every addition needs an ADR in docs/adr/.
+bytes
+jiff
+reqwest
+serde
+serde_json
+thiserror
+tokio
+tokio-util
+tracing
+hyper:testkit
+hyper-util:testkit
+http-body-util:testkit
+serde_yaml_ng:pipeline

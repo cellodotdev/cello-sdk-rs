@@ -1,0 +1,16 @@
+[package]
+name = "crd-fixtures"
+description = "Writes the manifests that scripts/crd-test.sh checks against the pinned Pipeline CRD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../../crates/cello-sdk", features = ["pipeline"] }
+example-pipelines = { path = "../../examples/pipelines" }
+
+[lints]
+workspace = true

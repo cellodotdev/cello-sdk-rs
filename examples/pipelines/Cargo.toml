@@ -1,0 +1,15 @@
+[package]
+name = "example-pipelines"
+description = "Generates the manifest of a pipeline that runs a Rust worker image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cello-sdk = { path = "../../crates/cello-sdk", features = ["pipeline"] }
+
+[lints]
+workspace = true

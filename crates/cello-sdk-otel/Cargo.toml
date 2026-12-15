@@ -1,0 +1,23 @@
+[package]
+name = "cello-sdk-otel"
+description = "OpenTelemetry tracing for cello workers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+cello-sdk = { path = "../cello-sdk" }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+
+[dev-dependencies]
+cello-sdk = { path = "../cello-sdk", features = ["testkit"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing", "trace"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

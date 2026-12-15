@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Runs a Rust pipeline end to end on a throwaway kind cluster: Postgres, the cello chart of the
+# release in cello.version, the example worker image run as managed stages under the hardened
+# defaults of cello 0.2.0, and a run triggered with the Rust client. Needs Docker, kind, kubectl
+# and helm.
+# Ported from cello's scripts/chart-kind-test.sh and scripts/lib/kind-postgres.sh at the pinned
+# release; the files it installs from are copied to test/e2e/cello by scripts/pin-cello.sh.
+#   E2E_KEEP=1   keep the cluster after the run
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+CLUSTER=cello-sdk-rs-e2e
+TAG=$(tr -d '[:space:]' < cello.version)
+ORCHESTRATOR="ghcr.io/cellodotdev/cello-orchestrator:$TAG"
+ORCHESTRATOR_LOCAL=cello-orchestrator:e2e
+CHART=oci://ghcr.io/cellodotdev/charts/cello
+WORKER_IMAGE=cello-sdk-rs-example-worker:e2e
+SINGLE_TASK_IMAGE=cello-sdk-rs-example-single-task:e2e
+NAMESPACE=examples
+CELLO=test/e2e/cello
+FORWARD_PORT=18081
+
+mkdir -p .build/e2e
+# A private kubeconfig keeps the throwaway cluster out of the user's contexts: kind delete cluster
+# would otherwise unset their current-context.
+KUBECONFIG="$PWD/.build/e2e/kubeconfig"
+export KUBECONFIG
+rm -f "$KUBECONFIG"
+
+kc() {
+  kubectl --context "kind-$CLUSTER" "$@"
+}
+psql_exec() {
+  kc -n cello exec -i statefulset/postgres -- psql -v ON_ERROR_STOP=1 -tA -U cello -d cello "$@"
+}
+fail() {
+  echo "e2e: $*" >&2
+  exit 1
+}
+
+FORWARD_PID=
+status=1
+diagnostics() {
+  kc get pods -A -o wide || true
+  kc -n cello logs deploy/cello --all-containers --tail=200 || true
+  for pod in $(kc -n "$NAMESPACE" get pods -o name 2>/dev/null); do
+    echo "--- $pod"
+    kc -n "$NAMESPACE" logs "$pod" --tail=100 || true
+  done
+  kc get events -A --sort-by=.lastTimestamp | tail -60 || true
+}
+cleanup() {
+  if [ "$status" -ne 0 ]; then
+    diagnostics || true
+  fi
+  if [ -n "$FORWARD_PID" ]; then
+    kill "$FORWARD_PID" >/dev/null 2>&1 || true
+    wait "$FORWARD_PID" >/dev/null 2>&1 || true
+  fi
+  if [ "${E2E_KEEP:-}" != 1 ]; then
+    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+# 1. The cluster, while the images build.
+kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+kind create cluster --name "$CLUSTER" --wait 120s &
+cluster_pid=$!
+
+docker pull -q "$ORCHESTRATOR" >/dev/null || fail "cannot pull $ORCHESTRATOR"
+# kind load fails with the multi-platform image of a registry when Docker uses its containerd image
+# store, so the nodes get a single-platform copy under a local name.
+printf 'FROM %s\n' "$ORCHESTRATOR" | docker build -q --provenance=false --sbom=false -t "$ORCHESTRATOR_LOCAL" - >/dev/null
+docker build -q --provenance=false --sbom=false -f conformance/worker/Dockerfile --build-arg PACKAGE=example-pipeline-worker -t "$WORKER_IMAGE" . >/dev/null
+if [ -f examples/single-task/Cargo.toml ]; then
+  docker build -q --provenance=false --sbom=false -f conformance/worker/Dockerfile --build-arg PACKAGE=example-single-task -t "$SINGLE_TASK_IMAGE" . >/dev/null
+fi
+wait "$cluster_pid" || fail "kind create cluster failed"
+
+kind load docker-image "$ORCHESTRATOR_LOCAL" "$WORKER_IMAGE" --name "$CLUSTER"
+if [ -f examples/single-task/Cargo.toml ]; then
+  kind load docker-image "$SINGLE_TASK_IMAGE" --name "$CLUSTER"
+fi
+
+# 2. Postgres 17.5 (the minimum supported server). Its image declares VOLUME
+# /var/lib/postgresql/data, so the data volume mounts there; the runtime role cello_app gets the
+# grants of postgres-roles.sql, and the Secrets of the chart test hold the connection URLs.
+kc create namespace cello
+kubectl kustomize "$CELLO/deploy/k8s/postgres" |
+  sed -e 's#postgres:[0-9.]*-alpine#postgres:17.5-alpine#' \
+    -e 's#mountPath: /var/lib/postgresql .*#mountPath: /var/lib/postgresql/data#' |
+  kc apply -n cello -f -
+kc -n cello rollout status statefulset/postgres --timeout=180s
+until psql_exec -c 'SELECT 1' >/dev/null 2>&1; do sleep 2; done
+psql_exec <"$CELLO/deploy/k8s/chart-test/roles.sql"
+psql_exec -v app=cello_app -v migrator=cello -v schema=public <"$CELLO/docs/postgres-roles.sql"
+kc apply -f "$CELLO/deploy/k8s/chart-test/secrets.yaml"
+
+# 3. The caller: a ServiceAccount that may act in every namespace (the pipeline is in $NAMESPACE).
+kc create namespace e2e
+kc create serviceaccount e2e-client -n e2e
+kc create namespace "$NAMESPACE"
+kc create secret generic squares-settings -n "$NAMESPACE" --from-literal=GREETING=hello
+
+# 4. The chart of the pinned release. WORKER_ORCHESTRATOR_URL defaults to the chart's Service, so
+# the managed pods reach http://cello.cello.svc:8080.
+helm install cello "$CHART" --version "$TAG" -n cello \
+  --set migrations.database.existingSecret=cello-database-migrations \
+  --set image.repository=cello-orchestrator \
+  --set image.tag=e2e \
+  --set image.pullPolicy=Never \
+  --set alerts.enabled=false \
+  --set dashboards.enabled=false \
+  --set 'auth.clusterPrincipals={e2e/e2e-client}' \
+  --wait --timeout 5m
+
+# 5. The pipelines, generated by the example with the image that was just loaded.
+rm -rf .build/e2e/manifests
+EXAMPLE_WORKER_IMAGE=$WORKER_IMAGE EXAMPLE_SINGLE_TASK_IMAGE=$SINGLE_TASK_IMAGE EXAMPLE_NAMESPACE=$NAMESPACE \
+  cargo run -q -p example-pipelines -- -o .build/e2e/manifests
+kc apply -f .build/e2e/manifests
+for pipeline in squares shout; do
+  kc -n "$NAMESPACE" wait --for=condition=Accepted "pipeline/$pipeline" --timeout=120s
+done
+# A Job-mode stage has no standing workers: only squares reports WorkersReady.
+kc -n "$NAMESPACE" wait --for=condition=WorkersReady pipeline/squares --timeout=300s
+
+# 6. The API, through a port-forward, and a token for the caller (audience: AUTH_AUDIENCE).
+kc -n cello port-forward svc/cello "$FORWARD_PORT:8080" >/dev/null 2>&1 &
+FORWARD_PID=$!
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://localhost:$FORWARD_PORT/readyz" >/dev/null ||
+  fail "the orchestrator did not answer /readyz"
+CELLO_ORCHESTRATOR_URL="http://localhost:$FORWARD_PORT"
+CELLO_TOKEN=$(kc create token e2e-client -n e2e --audience cello)
+export CELLO_ORCHESTRATOR_URL CELLO_TOKEN
+
+# 7. A run through the Rust client; it ends succeeded.
+trigger_out=$(cargo run -q -p example-trigger -- "$NAMESPACE" squares --input '{"count":6}')
+printf '%s\n' "$trigger_out"
+run_id=$(printf '%s\n' "$trigger_out" | awk '$1 == "run" && $3 == "created" { print $2; exit }')
+[ -n "$run_id" ] || fail "the trigger did not report a created run"
+printf '%s\n' "$trigger_out" | grep -qx "run $run_id succeeded" || fail "run $run_id did not end succeeded"
+
+# 7b. A Job-mode stage: one pod per task, a single-task worker whose exit status is the outcome.
+shout_out=$(cargo run -q -p example-trigger -- "$NAMESPACE" shout --input '{"text":"hello"}')
+printf '%s\n' "$shout_out"
+shout_id=$(printf '%s\n' "$shout_out" | awk '$1 == "run" && $3 == "created" { print $2; exit }')
+[ -n "$shout_id" ] || fail "the trigger did not report a created shout run"
+printf '%s\n' "$shout_out" | grep -qx "run $shout_id succeeded" || fail "shout run $shout_id did not end succeeded"
+
+# 8. The worker pods run hardened, with a token file and no token in the environment.
+pods=$(kc -n "$NAMESPACE" get pods -o jsonpath='{.items[*].metadata.name}')
+[ -n "$pods" ] || fail "no worker pods in $NAMESPACE"
+for pod in $pods; do
+  field() { kc -n "$NAMESPACE" get pod "$pod" -o jsonpath="$1"; }
+  [ "$(field '{.spec.securityContext.runAsUser}')" = 65532 ] || fail "$pod does not run as uid 65532"
+  [ "$(field '{.spec.containers[0].securityContext.readOnlyRootFilesystem}')" = true ] || fail "$pod has a writable root filesystem"
+  [ -n "$(field '{.spec.containers[0].env[?(@.name=="CELLO_TOKEN_FILE")].value}')" ] || fail "$pod has no CELLO_TOKEN_FILE"
+  [ -z "$(field '{.spec.containers[0].env[?(@.name=="CELLO_TOKEN")].name}')" ] || fail "$pod sets CELLO_TOKEN"
+  echo "e2e: $pod: uid 65532, read-only root filesystem, CELLO_TOKEN_FILE set"
+done
+
+# 9. The tasks ran on those pods, and the workers registered with the pipeline's scope.
+cargo run -q -p e2e-check -- --run "$run_id" --namespace "$NAMESPACE" --pipeline squares \
+  --pods "$(printf '%s\n' $pods | paste -sd, -)"
+
+status=0
+echo "e2e: ok"

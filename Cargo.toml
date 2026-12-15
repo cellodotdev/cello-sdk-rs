@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/cello-sdk",
+  "crates/cello-sdk-prometheus",
+  "crates/cello-sdk-otel",
+  "conformance/worker",
+  "examples/hello",
+  "examples/pipeline-worker",
+  "examples/pipelines",
+  "examples/single-task",
+  "examples/trigger",
+  "test/crd",
+  "test/e2e",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/cellodotdev/cello-sdk-rs"
+
+[workspace.dependencies]
+bytes = "1.12"
+jiff = { version = "1.1", features = ["serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["rt", "time", "sync", "macros", "signal", "fs"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

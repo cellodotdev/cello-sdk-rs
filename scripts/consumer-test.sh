@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that a tag of this repository works as a git dependency: creates a crate in a temporary
 # directory that depends on the tag and builds the code of examples/hello against it.
-#   scripts/consumer-test.sh v0.2.0
+#   scripts/consumer-test.sh v0.2.1
 # An argument that is not a version tag is taken as a branch, to try the script before tagging.
 set -euo pipefail
 cd "$(dirname "$0")/.."

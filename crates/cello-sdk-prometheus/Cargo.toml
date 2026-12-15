@@ -6,14 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-cello-sdk = { path = "../cello-sdk" }
+cello-sdk.workspace = true
 prometheus-client = "0.26"
 
 [dev-dependencies]
-cello-sdk = { path = "../cello-sdk", features = ["testkit"] }
+cello-sdk = { workspace = true, features = ["testkit"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

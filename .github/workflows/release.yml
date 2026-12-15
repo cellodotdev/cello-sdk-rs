@@ -58,10 +58,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      # Only the first publish of a new crate uses a token; once a trusted publisher is configured for
-      # the crate on crates.io the secret is deleted and the OIDC exchange below is used.
-      BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
@@ -70,8 +66,7 @@ jobs:
       - run: rustup show
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-        if: env.BOOTSTRAP_TOKEN == ''
       - name: Publish to crates.io
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --workspace

@@ -4,6 +4,10 @@ All notable changes to this workspace are recorded here, following [Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow publishes to crates.io only through trusted publishing; the bootstrap token fallback is gone.
+
 ## [0.2.1] - 2026-12-15
 
 ### Added
